@@ -1,0 +1,25 @@
+[tool.poetry]
+name = "tap-amilia"
+version = "0.1.0"
+description = "Amilia v3 Singer tap built with the Hotglue Singer SDK."
+authors = ["Hotglue"]
+license = "MIT"
+readme = "README.md"
+
+[tool.poetry.dependencies]
+python = ">=3.10,<3.11"
+requests = ">=2.31,<3"
+hotglue-singer-sdk = "1.0.53"
+backoff = ">=1.8,<2"
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8,<10"
+responses = ">=0.25,<0.27"
+ruff = ">=0.15,<0.18"
+
+[build-system]
+requires = ["poetry-core>=1.0.8"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry.scripts]
+tap-amilia = "tap_amilia.tap:TapAmilia.cli"
