@@ -1,31 +1,34 @@
-"""Amilia transport using the SDK's request, auth and pagination hooks."""
+"""Amilia REST client: Basic→Bearer auth and Paging.Next pagination."""
 
-import random
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from __future__ import annotations
+
 from functools import cached_property
-from typing import ClassVar
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from typing import Any, ClassVar
+from urllib.parse import parse_qs, urlparse
 
-import backoff
 import requests
 from hotglue_singer_sdk.authenticators import APIAuthenticatorBase
 from hotglue_singer_sdk.exceptions import FatalAPIError
 from hotglue_singer_sdk.streams import RESTStream
 
 HOST = "https://app.amilia.com"
-AUTH_URL = HOST + "/api/v3/authenticate"
+AUTH_URL = f"{HOST}/api/v3/authenticate"
 
 
 class AmiliaAuthenticator(APIAuthenticatorBase):
-    """Exchange Basic credentials once per tap, lazily (discovery is offline)."""
+    """Exchange Basic credentials for a Bearer token on first use.
 
-    def __init__(self, stream):
+    Discovery stays offline: the token request runs lazily when a stream
+    first needs auth_headers.
+    """
+
+    def __init__(self, stream: RESTStream) -> None:
         super().__init__(stream)
         self.stream = stream
+        self._token: str | None = None
 
-    @cached_property
-    def token(self):
+    def _exchange_token(self) -> str:
+        """Authenticate with Basic credentials and return the Amilia Token."""
         request = requests.Request(
             "GET",
             AUTH_URL,
@@ -37,177 +40,63 @@ class AmiliaAuthenticator(APIAuthenticatorBase):
             token = response.json()["Token"]
         except (ValueError, KeyError, TypeError):
             raise FatalAPIError("Authentication response must contain Token") from None
-        if not isinstance(token, str) or not token.strip():
-            raise FatalAPIError("Authentication returned an invalid Token")
         return token
 
     @property
-    def auth_headers(self):
-        return {"Authorization": f"Bearer {self.token}"}
+    def auth_headers(self) -> dict:
+        """Return Bearer authorization headers, fetching a token if needed."""
+        if self._token is None:
+            self._token = self._exchange_token()
+        return {"Authorization": f"Bearer {self._token}"}
 
 
 class AmiliaStream(RESTStream):
-    """Full-table paginated stream; never trust a server-provided credential target."""
+    """Full-table Amilia v3 stream with Items / Paging.Next pagination.
+
+    All Amilia streams are FULL_TABLE: the API has no safe updated-since
+    filters for incremental replication.
+    """
 
     primary_keys: ClassVar[list[str]] = ["Id"]
     replication_key = None
     records_jsonpath = "$.Items[*]"
+    next_page_token_jsonpath = "$.Paging.Next"
 
     @property
-    def url_base(self):
-        return f"{HOST}/api/v3/{self.config['language']}/org/{self.config['org_identifier']}"
+    def url_base(self) -> str:
+        """Return the org-scoped Amilia v3 API root."""
+        language = self.config.get("language", "en")
+        org = self.config["org_identifier"]
+        return f"{HOST}/api/v3/{language}/org/{org}"
+
+    @cached_property
+    def authenticator(self) -> AmiliaAuthenticator:
+        """Return a Basic→Bearer authenticator for this stream."""
+        return AmiliaAuthenticator(self)
 
     @property
-    def authenticator(self):
-        return self._amilia_authenticator
+    def http_headers(self) -> dict:
+        """Return base HTTP headers for Amilia JSON requests."""
+        return {"Accept": "application/json"}
 
-    @property
-    def timeout(self):
-        return 60
-
-    def validate_page_url(self, url):
-        """Require the exact HTTPS origin and stream path before adding credentials."""
-        try:
-            parsed = urlsplit(url)
-            valid = (
-                parsed.scheme == "https"
-                and parsed.netloc == "app.amilia.com"
-                and parsed.path == urlsplit(self.get_url(None)).path
-                and not parsed.fragment
-            )
-        except ValueError:
-            valid = False
-        if not valid:
-            raise FatalAPIError("Unsafe Paging.Next URL (origin or organization/stream path)")
-
-    def prepare_request(self, context, next_page_token):
-        if next_page_token is None:
-            self._seen_pages = set()
-            self._seen_results = set()
-            self.page_count = 0
-            url = self.get_url(context)
-            params = {"page": 1, "perPage": self.config["per_page"]}
+    def get_url_params(
+        self,
+        context: dict | None,
+        next_page_token: Any | None,
+    ) -> dict[str, Any]:
+        """Build page/perPage and stream filters; parse page from Paging.Next."""
+        params: dict[str, Any] = {
+            "perPage": self.config.get("per_page", 200),
+            **self.get_filters(context),
+        }
+        if next_page_token:
+            page = parse_qs(urlparse(str(next_page_token)).query).get("page", [None])[0]
+            if page is not None:
+                params["page"] = page
         else:
-            url, params = next_page_token, {}
-        self.validate_page_url(url)
-        parsed = urlsplit(url)
-        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-        query.update(params)
-        # Preserve required visibility/history filters even if Next omits them.
-        query.update(self.get_url_params(context, next_page_token))
-        url = urlunsplit(parsed._replace(query=urlencode(query)))
-        # Compare canonicalized queries too, so reordered query parameters cannot loop.
-        parsed = urlsplit(url)
-        query = parse_qsl(parsed.query, keep_blank_values=True)
-        key = (parsed.path, urlencode(sorted(query)))
-        if key in self._seen_pages:
-            raise FatalAPIError("Repeated pagination page URL")
-        self._seen_pages.add(key)
-        return self.build_prepared_request(
-            method="GET",
-            url=url,
-            params={},
-            headers={"Accept": "application/json"},
-        )
+            params["page"] = 1
+        return params
 
-    def _request(self, prepared_request, context):
-        # SDK 1.x follows redirects by default. Reject them, including for Basic auth.
-        response = self.requests_session.send(
-            prepared_request,
-            timeout=self.timeout,
-            allow_redirects=False,
-        )
-        self.validate_response(response)
-        return response
-
-    def validate_response(self, response):
-        self._retry_after = None
-        if 300 <= response.status_code < 400:
-            raise FatalAPIError("Amilia redirects are not permitted")
-        if response.status_code == 429:
-            value = response.headers.get("Retry-After")
-            if value:
-                try:
-                    seconds = float(value)
-                except ValueError:
-                    try:
-                        seconds = (
-                            parsedate_to_datetime(value) - datetime.now(timezone.utc)
-                        ).total_seconds()
-                    except (ValueError, TypeError, OverflowError):
-                        seconds = None
-                if seconds is not None:
-                    # Do not retry earlier than the server asks; fail on excessive waits.
-                    if seconds > 300:
-                        raise FatalAPIError("Retry-After exceeds maximum wait of 300 seconds")
-                    self._retry_after = max(0, seconds)
-        super().validate_response(response)
-
-    def request_decorator(self, func):
-        # backoff 1.x cannot pass exceptions into its wait generator. The SDK hook
-        # stores Retry-After on validation; jitter must not shorten the server delay.
-        return backoff.on_exception(
-            self.backoff_wait_generator,
-            self.backoff_exceptions(),
-            max_tries=5,
-            jitter=None,
-            on_backoff=self.backoff_handler,
-        )(func)
-
-    def backoff_wait_generator(self):
-        attempt = 0
-        while True:
-            delay = getattr(self, "_retry_after", None)
-            yield delay if delay is not None else random.uniform(0, min(60, 2**attempt))
-            attempt += 1
-
-    def backoff_handler(self, details):
-        self.logger.warning(
-            "Retrying Amilia request after %.1fs (attempt %s/5)", details["wait"], details["tries"]
-        )
-
-    def parse_response(self, response):
-        try:
-            body = response.json()
-        except ValueError:
-            raise FatalAPIError("Amilia returned invalid JSON") from None
-        if not isinstance(body, dict) or not isinstance(body.get("Items"), list):
-            raise FatalAPIError("Expected an Items array")
-        paging = body.get("Paging")
-        if (
-            not isinstance(paging, dict)
-            or "Next" not in paging
-            or type(paging.get("TotalCount")) is not int
-            or paging["TotalCount"] < 0
-        ):
-            raise FatalAPIError("Expected Paging.TotalCount and explicit Paging.Next")
-        next_url = paging["Next"]
-        # Live v3 returns an empty string on final pages (also accept JSON null).
-        if next_url is not None and next_url != "":
-            if not isinstance(next_url, str):
-                raise FatalAPIError("Paging.Next must be an absolute URL or null")
-            self.validate_page_url(next_url)
-        for row in body["Items"]:
-            if not isinstance(row, dict) or any(
-                type(row.get(key)) is not int for key in self.primary_keys
-            ):
-                raise FatalAPIError("Every Amilia record must contain integer primary keys")
-        if body["Items"]:
-            signature = tuple(
-                sorted(tuple(row[key] for key in self.primary_keys) for row in body["Items"])
-            )
-            if signature in self._seen_results:
-                raise FatalAPIError("Repeated pagination page results")
-            self._seen_results.add(signature)
-        self.page_count += 1
-        self.logger.info(
-            "%s page %s: %s records, total %s",
-            self.name,
-            self.page_count,
-            len(body["Items"]),
-            paging["TotalCount"],
-        )
-        yield from body["Items"]
-
-    def get_next_page_token(self, response, previous_token):
-        return response.json()["Paging"]["Next"]
+    def get_filters(self, context: dict | None) -> dict[str, Any]:
+        """Return stream-specific query filters applied on every page."""
+        return {}

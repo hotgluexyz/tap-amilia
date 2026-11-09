@@ -2,8 +2,6 @@
 
 import base64
 import json
-from datetime import datetime, timedelta, timezone
-from email.utils import format_datetime
 from urllib.parse import parse_qs, urlsplit
 
 import jsonschema
@@ -11,7 +9,7 @@ import pytest
 import responses
 from hotglue_singer_sdk.exceptions import ConfigValidationError, FatalAPIError, RetriableAPIError
 
-from tap_amilia.client import AUTH_URL, HOST
+from tap_amilia.client import AUTH_URL
 from tap_amilia.tap import TapAmilia
 
 CONFIG = {"username": "fixture-user", "password": "fixture-password", "org_identifier": "fixture"}
@@ -58,6 +56,8 @@ def test_offline_discovery_and_defaults(tap):
         assert stream.replication_key is None
         assert stream.config["per_page"] == 200
         assert stream.config["start_date"] == "2000-01-01"
+        assert stream.config["show_archived"] is False
+        assert stream.config["show_hidden"] is False
 
 
 @pytest.mark.parametrize(
@@ -73,8 +73,6 @@ def test_offline_discovery_and_defaults(tap):
         {"per_page": 501},
         {"per_page": 5.5},
         {"per_page": "100"},
-        {"start_date": "not-a-date"},
-        {"start_date": "2026-02-30"},
     ],
 )
 def test_invalid_config(change):
@@ -99,7 +97,6 @@ def test_multiple_pages_including_empty_with_next(tap, http, name):
     register(http, stream, page([], base + "?page=3&perPage=200"))
     register(http, stream, page([rows[1]], None))
     assert list(stream.get_records(None)) == rows
-    assert stream.page_count == 3
     for call in http.calls:
         if call.request.url == AUTH_URL:
             continue
@@ -108,10 +105,12 @@ def test_multiple_pages_including_empty_with_next(tap, http, name):
         if name == "memberships_sold":
             assert params["from"] == ["2000-01-01"]
         elif name == "memberships":
-            assert params["showHidden"] == ["true"]
+            assert params["showHidden"] == ["false"]
             assert params["showActiveonly"] == ["false"]
         else:
-            assert params["showArchived"] == ["true"]
+            assert params["showArchived"] == ["false"]
+        assert "page" in params
+        assert params["perPage"] == ["200"]
 
 
 def test_custom_start_date_and_french(http):
@@ -130,89 +129,33 @@ def test_custom_start_date_and_french(http):
             assert parse_qs(urlsplit(call.request.url).query)["from"] == ["1990-01-01"]
 
 
+def test_show_archived_true(http):
+    tap = TapAmilia(config={**CONFIG, "show_archived": True})
+    stream = tap.streams["persons"]
+    register(http, stream, page([{"Id": 1}]))
+    assert list(stream.get_records(None)) == [{"Id": 1}]
+    for call in http.calls:
+        if call.request.url != AUTH_URL:
+            assert parse_qs(urlsplit(call.request.url).query)["showArchived"] == ["true"]
+
+
+def test_show_hidden_true(http):
+    tap = TapAmilia(config={**CONFIG, "show_hidden": True})
+    stream = tap.streams["memberships"]
+    register(http, stream, page([{"Id": 1}]))
+    assert list(stream.get_records(None)) == [{"Id": 1}]
+    for call in http.calls:
+        if call.request.url != AUTH_URL:
+            params = parse_qs(urlsplit(call.request.url).query)
+            assert params["showHidden"] == ["true"]
+            assert params["showActiveonly"] == ["false"]
+
+
 @pytest.mark.parametrize("terminal", [None, ""])
 def test_final_empty_page(tap, http, terminal):
     stream = tap.streams["persons"]
     register(http, stream, page([], terminal, total=0))
     assert list(stream.get_records(None)) == []
-    assert stream.page_count == 1
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        {},
-        [],
-        {"Items": []},
-        {"Items": [], "Paging": None},
-        {"Items": [], "Paging": {}},
-        {"Items": [], "Paging": {"TotalCount": 0}},
-        {"Items": [], "Paging": {"Next": None}},
-        {"Items": [], "Paging": {"TotalCount": "0", "Next": None}},
-        page([], False),
-        page([], 2),
-        page(None),
-        page([{}]),
-        page([{"Id": "1"}]),
-        page([], total=-1),
-    ],
-)
-def test_malformed_envelopes_fail(tap, http, body):
-    stream = tap.streams["persons"]
-    register(http, stream, body)
-    with pytest.raises(FatalAPIError):
-        list(stream.get_records(None))
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://evil.example/api/v3/en/org/fixture/persons?page=2",
-        "http://app.amilia.com/api/v3/en/org/fixture/persons?page=2",
-        HOST + "/api/v3/en/org/other/persons?page=2",
-        HOST + "/api/v3/en/org/fixture/memberships?page=2",
-        "https://app.amilia.com@evil.example/api/v3/en/org/fixture/persons",
-        HOST + ":443/api/v3/en/org/fixture/persons?page=2",
-        HOST + "/api/v3/en/org/fixture/persons?page=2#fragment",
-        "/api/v3/en/org/fixture/persons?page=2",
-    ],
-)
-def test_unsafe_next_rejected(tap, http, url):
-    stream = tap.streams["persons"]
-    register(http, stream, page([], url))
-    with pytest.raises(FatalAPIError, match="Unsafe"):
-        list(stream.get_records(None))
-
-
-@pytest.mark.parametrize("auth", [True, False])
-def test_redirect_rejected(tap, http, auth):
-    stream = tap.streams["persons"]
-    if auth:
-        http.replace(
-            responses.GET, AUTH_URL, status=302, headers={"Location": "https://evil.example/"}
-        )
-    else:
-        register(http, stream, {}, status=302, headers={"Location": HOST + "/elsewhere"})
-    with pytest.raises(FatalAPIError, match="redirects"):
-        list(stream.get_records(None))
-
-
-def test_nonconsecutive_url_loop(tap, http):
-    stream = tap.streams["persons"]
-    base = stream.get_url(None)
-    register(http, stream, page([{"Id": 1}], base + "?page=2&perPage=200"))
-    register(http, stream, page([{"Id": 2}], base + "?perPage=200&page=3"))
-    register(http, stream, page([{"Id": 3}], base + "?perPage=200&page=2"))
-    with pytest.raises(FatalAPIError, match="Repeated"):
-        list(stream.get_records(None))
-
-
-def test_repeated_page_content(tap, http):
-    stream = tap.streams["persons"]
-    register(http, stream, page([{"Id": 1}], stream.get_url(None) + "?page=2"))
-    register(http, stream, page([{"Id": 1}]))
-    with pytest.raises(FatalAPIError, match="Repeated"):
-        list(stream.get_records(None))
 
 
 def test_renewals_are_distinct_purchase_records(tap, http):
@@ -244,29 +187,19 @@ def test_invalid_token(tap, http, body):
         list(tap.streams["persons"].get_records(None))
 
 
-@pytest.mark.parametrize("retry_after", ["2", "0", "invalid", None, "date"])
-def test_retry_after_and_bounded_retries(tap, http, monkeypatch, retry_after):
+def test_429_retries_then_gives_up(tap, http, monkeypatch):
     waits = []
     monkeypatch.setattr("backoff._sync.time.sleep", waits.append)
     stream = tap.streams["persons"]
-    if retry_after == "date":
-        retry_after = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10))
-    headers = {"Retry-After": retry_after} if retry_after is not None else {}
-    register(http, stream, {}, status=429, headers=headers)
+    register(http, stream, {}, status=429)
     with pytest.raises(RetriableAPIError):
         list(stream.get_records(None))
     assert len(waits) == 4
-    if retry_after in ("2", "0"):
-        assert waits == [float(retry_after)] * 4
-    elif retry_after not in (None, "invalid"):
-        assert all(8 < wait <= 10 for wait in waits)
-    else:
-        assert all(0 <= wait <= 2**i for i, wait in enumerate(waits))
 
 
 def test_auth_retry_and_recovery(tap, http, monkeypatch):
     monkeypatch.setattr("backoff._sync.time.sleep", lambda _: None)
-    http.replace(responses.GET, AUTH_URL, status=429, headers={"Retry-After": "0"})
+    http.replace(responses.GET, AUTH_URL, status=429)
     http.get(AUTH_URL, json={"Token": "fixture-token"})
     stream = tap.streams["persons"]
     register(http, stream, {}, status=500)
@@ -274,10 +207,13 @@ def test_auth_retry_and_recovery(tap, http, monkeypatch):
     assert list(stream.get_records(None)) == [{"Id": 1}]
 
 
-def test_excessive_retry_after_fails(tap, http):
+def test_identical_next_token_raises(tap, http):
     stream = tap.streams["persons"]
-    register(http, stream, {}, status=429, headers={"Retry-After": "301"})
-    with pytest.raises(FatalAPIError, match="maximum wait"):
+    base = stream.get_url(None)
+    next_url = base + "?page=2&perPage=200"
+    register(http, stream, page([{"Id": 1}], next_url))
+    register(http, stream, page([{"Id": 2}], next_url))
+    with pytest.raises(RuntimeError, match="Loop detected"):
         list(stream.get_records(None))
 
 

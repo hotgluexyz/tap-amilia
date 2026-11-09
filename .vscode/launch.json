@@ -1,0 +1,60 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "tap-amilia discover",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "tap_amilia.tap",
+            "cwd": "${workspaceFolder}/.secrets",
+            "args": [
+                "--config",
+                "config.json",
+                "--discover",
+                ">",
+                "catalog.json"
+            ],
+            "justMyCode": false,
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "tap-amilia sync",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "tap_amilia.tap",
+            "cwd": "${workspaceFolder}/.secrets",
+            "args": [
+                "--config",
+                "config.json",
+                "--catalog",
+                "catalog-selected.json",
+                ">",
+                "data.singer"
+            ],
+            "justMyCode": false,
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "tap-amilia sync state",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "tap_amilia.tap",
+            "cwd": "${workspaceFolder}/.secrets",
+            "args": [
+                "--config",
+                "config.json",
+                "--catalog",
+                "catalog-selected.json",
+                "--state",
+                "state.json",
+                ">",
+                "data.singer"
+            ],
+            "justMyCode": false,
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "console": "integratedTerminal"
+        }
+    ]
+}

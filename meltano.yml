@@ -22,5 +22,11 @@ plugins:
       value: 200
     - name: start_date
       value: '2000-01-01'
+    - name: show_archived
+      kind: boolean
+      value: false
+    - name: show_hidden
+      kind: boolean
+      value: false
     settings_group_validation:
     - [username, password, org_identifier]

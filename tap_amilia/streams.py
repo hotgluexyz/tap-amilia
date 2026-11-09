@@ -1,19 +1,21 @@
-"""Stream endpoints and explicit, nullable schemas for Amilia v3."""
+"""Amilia v3 streams: persons, membership definitions, and sold memberships."""
 
-from typing import ClassVar
+from __future__ import annotations
+
+from typing import Any, ClassVar
 
 from tap_amilia.client import AmiliaStream
 
 
-def scalar(kind):
+def scalar(kind: str) -> dict:
     return {"type": [kind, "null"]}
 
 
-def obj(**properties):
+def obj(**properties: dict) -> dict:
     return {"type": ["object", "null"], "properties": properties}
 
 
-def array(items):
+def array(items: dict) -> dict:
     return {"type": ["array", "null"], "items": items}
 
 
@@ -62,13 +64,19 @@ MEMBERSHIP_DETAILS = obj(
 
 
 class PersonsStream(AmiliaStream):
-    """Organization persons, with account links and membership definition IDs."""
+    """Organization persons (FULL_TABLE).
+
+    Endpoint: GET /persons. Sends showArchived from config
+    show_archived (default false). No date filter exists on this endpoint,
+    so every sync re-reads the person list.
+    """
 
     name = "persons"
     path = "/persons"
 
-    def get_url_params(self, context, next_page_token):
-        return {"showArchived": "true"}
+    def get_filters(self, context: dict | None) -> dict[str, Any]:
+        """Apply the configured showArchived filter on every page."""
+        return {"showArchived": str(self.config.get("show_archived", False)).lower()}
 
     schema = obj(
         **PERSON["properties"],
@@ -146,13 +154,22 @@ class PersonsStream(AmiliaStream):
 
 
 class MembershipsStream(AmiliaStream):
-    """Membership definitions, not individual purchases."""
+    """Membership definitions (FULL_TABLE), not individual purchases.
+
+    Endpoint: GET /memberships. Sends showHidden from config
+    show_hidden (default false) and always showActiveonly=false.
+    No date filter exists on this endpoint.
+    """
 
     name = "memberships"
     path = "/memberships"
 
-    def get_url_params(self, context, next_page_token):
-        return {"showHidden": "true", "showActiveonly": "false"}
+    def get_filters(self, context: dict | None) -> dict[str, Any]:
+        """Apply showHidden from config; include inactive definitions."""
+        return {
+            "showHidden": str(self.config.get("show_hidden", False)).lower(),
+            "showActiveonly": "false",
+        }
 
     schema = obj(
         Id=INTEGER,
@@ -175,14 +192,22 @@ class MembershipsStream(AmiliaStream):
 
 
 class MembershipsSoldStream(AmiliaStream):
-    """Purchased memberships with person, definition, state and expiration."""
+    """Purchased memberships (FULL_TABLE) with person, level, state, and expiration.
+
+    Endpoint: GET /memberships/sold. Always sends from=start_date because
+    Amilia defaults to the last 30 days when from is omitted. start_date
+    is a purchase-history window, not a Singer bookmark—State /
+
+    Renewals reuse sold Id with a different InvoiceItemId, so the
+    primary key is composite.
+    """
 
     name = "memberships_sold"
     path = "/memberships/sold"
-    # Renewals share Id; the invoice item identifies each purchase occurrence.
     primary_keys: ClassVar[list[str]] = ["Id", "InvoiceItemId"]
 
-    def get_url_params(self, context, next_page_token):
+    def get_filters(self, context: dict | None) -> dict[str, Any]:
+        """Bound purchase history with the configured start_date window."""
         return {"from": self.config["start_date"]}
 
     schema = obj(

@@ -6,12 +6,14 @@ Minimal Amilia v3 Singer tap using `hotglue-singer-sdk`. Python **3.10**.
 
 | Setting | Required | Default | Contract |
 |---|---|---|---|
-| `username` | yes | — | Amilia API username (secret) |
-| `password` | yes | — | Amilia API password (secret) |
+| `username` | yes | — | Amilia API username |
+| `password` | yes | — | Amilia API password |
 | `org_identifier` | yes | — | Organization numeric ID or URL slug (letters, digits, `_`, `-`) |
 | `language` | no | `en` | `en` or `fr` |
 | `per_page` | no | `200` | Integer from 5 through 500 |
-| `start_date` | no | `2000-01-01` | Inclusive purchase-history lower bound, `YYYY-MM-DD` (not an incremental bookmark) |
+| `start_date` | no | `2000-01-01` | Inclusive purchase-history lower bound for `memberships_sold`, `YYYY-MM-DD` (not an incremental bookmark) |
+| `show_archived` | no | `false` | Include archived persons on the `persons` stream (`showArchived`) |
+| `show_hidden` | no | `false` | Include hidden membership definitions on the `memberships` stream (`showHidden`) |
 
 Store credentials and outputs only in ignored `.secrets/`. Example `.secrets/config.json`:
 
@@ -27,20 +29,17 @@ Store credentials and outputs only in ignored `.secrets/`. Example `.secrets/con
 
 The host is fixed to `https://app.amilia.com`; there is no configurable API host.
 Authentication is a GET to `/api/v3/authenticate` with HTTP Basic credentials.
-The response `Token` is cached for the tap instance and used as a Bearer token.
-Discovery requires configuration but makes **no API calls**. Authentication errors
-fail immediately; no automatic credential refresh or invented token-expiry policy.
-Environment config is available with `--config ENV`; see `.env.example`.
+The response `Token` is cached per stream authenticator and used as a Bearer token.
+Discovery requires configuration but makes **no API calls**.
 
 ## Stream contract
 
 All endpoints have prefix `/api/v3/{language}/org/{org_identifier}`.
-All streams use **FULL_TABLE**, integer primary keys, no replication key,
-no incremental bookmarks and no deletions/tombstones. Each run re-reads the
-configured purchase-history range. Sold memberships always send `from=start_date`
+All streams use **FULL_TABLE**: Amilia has no safe updated-since filters, so every
+run re-reads the configured range. Sold memberships always send `from=start_date`
 to avoid Amilia's last-30-days default. Definitions include hidden/inactive entries
-(`showHidden=true`, `showActiveonly=false`); persons include archived entries
-(`showArchived=true`) for downstream filtering. These filters persist on every page.
+(`showActiveonly=false`, plus `showHidden` from config `show_hidden`); persons
+send `showArchived` from config `show_archived`. Both visibility flags default false.
 
 | Stream | Endpoint | Primary key | Meaning |
 |---|---|---|---|
@@ -48,33 +47,18 @@ to avoid Amilia's last-30-days default. Definitions include hidden/inactive entr
 | `memberships` | `/memberships` | `Id` | Membership definitions, price, restrictions and duration configuration |
 | `memberships_sold` | `/memberships/sold` | `Id`, `InvoiceItemId` | Purchases with `MembershipId`, `Person.Id`, `EffectiveDate`, nullable `ExpirationDate`, and `State` |
 
-Sold `Id` is **not unique across full purchase history**: live v3 returns renewals
-with the same `Id` but different invoice items and purchase dates. The composite
-key preserves those occurrences rather than silently overwriting renewals.
+Sold `Id` is **not unique across full purchase history**: renewals share `Id` with
+different invoice items. The composite key preserves those occurrences.
 
 `persons.Memberships[].Id` references a **membership definition**, not a sold
 membership ID. Join sold memberships to persons via `Person.Id`, and to definitions
-via `MembershipId` (also exposed as `Membership.Id`). Expiration belongs to the
-sold membership; never infer it from a person's membership reference or assume
-that null means expired. Dates remain API strings (date-only and offset timestamps
-are both preserved). All sample fields are explicitly typed, including nested
-objects and array items. Nested data remains structured in Singer JSON, not
-double-encoded JSON strings; downstream targets may serialize these to JSON.
+via `MembershipId` (also exposed as `Membership.Id`). Prefer `memberships.Name`
+for membership level description; `sold.Membership.Name` often includes a person prefix.
 
-Pagination uses the `Items` / `Paging.TotalCount` / `Paging.Next` envelope, following
-the absolute `Next` URL until **explicit null or empty string** (the terminal marker
-observed on live v3), retaining required filters, including after empty pages.
-Missing/malformed paging is fatal rather than silently truncating data.
-The next URL must retain the HTTPS origin and exact organization/stream path;
-redirects are rejected before any redirected authenticated request. Repeated URLs
-and page results fail instead of looping. TotalCount is diagnostic, not a stopping
-condition (the dataset may change while reading).
-
-429 and transient network/5xx failures have at most **5 attempts**. Numeric or
-HTTP-date `Retry-After` is honored without shortening the wait; a delay over
-300 seconds fails for operator intervention. Otherwise use bounded exponential
-backoff with jitter. Requests time out after 60 seconds. Logs do not include
-credentials, tokens, response bodies or individual records.
+Pagination uses the `Items` / `Paging.Next` envelope. The tap reads `page` from the
+absolute Next URL and continues until Next is null or empty. Filters are reapplied
+on every reconstructed page. 429 and transient failures use the SDK's default
+exponential backoff (up to 5 attempts).
 
 ## Install, discover and sync
 
@@ -104,7 +88,7 @@ PY
 ```bash
 (cd .secrets && ../.venv/bin/tap-amilia --config config.json \
   --catalog catalog-selected.json > data.singer 2> sync.log)
-.venv/bin/python -m pytest -q > .secrets/pytest.log 2>&1
+.venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
 ```
@@ -114,8 +98,8 @@ private. Do not install `singer-python` alongside the SDK's
 `pipelinewise-singer-python`; the packages share a Python namespace.
 
 Tests use synthetic HTTP fixtures without live credentials and cover auth,
-pagination, unsafe URLs/redirects, retries, config validation and typed nested
-Singer output. API reference: <https://app.amilia.com/api/docs/v3>.
+pagination, filters, config validation and typed nested Singer output.
+API reference: <https://app.amilia.com/apidocs/ApiDocs/V3Org-2.html>.
 
 ## License
 
