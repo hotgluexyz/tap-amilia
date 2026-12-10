@@ -2,6 +2,7 @@
 
 import base64
 import json
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import jsonschema
@@ -48,12 +49,15 @@ def test_offline_discovery_and_defaults(tap):
         "persons",
         "memberships",
         "memberships_sold",
+        "journal_entries",
+        "ledger_codes",
     }
     for stream in tap.streams.values():
-        assert stream.replication_method == "FULL_TABLE"
+        incremental = stream.name == "journal_entries"
+        assert stream.replication_method == ("INCREMENTAL" if incremental else "FULL_TABLE")
         expected_keys = ["Id", "InvoiceItemId"] if stream.name == "memberships_sold" else ["Id"]
         assert stream.primary_keys == expected_keys
-        assert stream.replication_key is None
+        assert stream.replication_key == ("EffectiveDate" if incremental else None)
         assert stream.config["per_page"] == 200
         assert stream.config["start_date"] == "2000-01-01"
         assert stream.config["show_archived"] is False
@@ -86,7 +90,9 @@ def test_required_config(missing):
         TapAmilia(config={k: v for k, v in CONFIG.items() if k != missing})
 
 
-@pytest.mark.parametrize("name", ["persons", "memberships", "memberships_sold"])
+@pytest.mark.parametrize(
+    "name", ["persons", "memberships", "memberships_sold", "journal_entries", "ledger_codes"]
+)
 def test_multiple_pages_including_empty_with_next(tap, http, name):
     stream = tap.streams[name]
     base = stream.get_url(None)
@@ -104,6 +110,9 @@ def test_multiple_pages_including_empty_with_next(tap, http, name):
         params = parse_qs(urlsplit(call.request.url).query)
         if name == "memberships_sold":
             assert params["from"] == ["2000-01-01"]
+        elif name == "journal_entries":
+            assert params["from"] == ["2000-01-01"]
+            assert params["to"] == [datetime.now(timezone.utc).date().isoformat()]
         elif name == "memberships":
             assert params["showHidden"] == ["false"]
             assert params["showActiveonly"] == ["false"]
@@ -149,6 +158,43 @@ def test_show_hidden_true(http):
             params = parse_qs(urlsplit(call.request.url).query)
             assert params["showHidden"] == ["true"]
             assert params["showActiveonly"] == ["false"]
+
+
+@pytest.mark.parametrize(
+    ("bookmark", "expected_from"),
+    [("2026-12-08T06:30:03.187-05:00", "2026-12-07"), ("2026-03-01T00:00:00-05:00", "2026-02-28")],
+)
+def test_journal_entries_resume_one_day_before_bookmark(http, bookmark, expected_from):
+    state = {
+        "bookmarks": {
+            "journal_entries": {
+                "replication_key": "EffectiveDate",
+                "replication_key_value": bookmark,
+            }
+        }
+    }
+    tap = TapAmilia(config={**CONFIG, "start_date": "2026-01-01"}, state=state)
+    stream = tap.streams["journal_entries"]
+    register(http, stream, page([]))
+    stream.sync()
+    params = parse_qs(urlsplit(http.calls[-1].request.url).query)
+    assert params["from"] == [expected_from]
+
+
+def test_journal_entries_never_start_before_start_date(http):
+    state = {
+        "bookmarks": {
+            "journal_entries": {
+                "replication_key": "EffectiveDate",
+                "replication_key_value": "2026-12-01T00:00:00-05:00",
+            }
+        }
+    }
+    tap = TapAmilia(config={**CONFIG, "start_date": "2026-12-01"}, state=state)
+    stream = tap.streams["journal_entries"]
+    register(http, stream, page([]))
+    stream.sync()
+    assert parse_qs(urlsplit(http.calls[-1].request.url).query)["from"] == ["2026-12-01"]
 
 
 @pytest.mark.parametrize("terminal", [None, ""])
@@ -243,6 +289,38 @@ def test_singer_nested_schema_and_record_contract(tap, http, capsys):
             "Membership": {"Id": 10, "Name": "Fixture"},
             "ExpirationDate": None,
             "State": "Active",
+        },
+        "journal_entries": {
+            "Id": 608476559,
+            "EffectiveDate": "2026-12-01T00:00:00-05:00",
+            "LedgerEntry": {"Id": 7, "Code": "0004", "Title": "Deferred revenues"},
+            "Amount": 5.25,
+            "PostingType": "Debit",
+            "Invoice": {"Id": 47528338},
+            "Payment": None,
+            "IsCorrection": False,
+            "GroupType": "ServiceRendered",
+            "Details": [
+                {
+                    "Id": 108706317,
+                    "Amount": 5.25,
+                    "PostingType": "Debit",
+                    "RevenueLedger": {
+                        "Id": 8,
+                        "Code": "02-01-0-180",
+                        "Title": "Membership Revenue",
+                    },
+                    "ContraRevenueLedger": None,
+                }
+            ],
+        },
+        "ledger_codes": {
+            "Id": 8,
+            "Code": "02-01-0-180",
+            "Title": "Membership Revenue",
+            "LedgerType": "Revenue",
+            "IsArchived": False,
+            "IsSystemGenerated": False,
         },
     }
     for name, record in fixtures.items():
