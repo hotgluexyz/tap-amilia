@@ -1,7 +1,8 @@
-"""Amilia v3 streams: persons, membership definitions, and sold memberships."""
+"""Amilia v3 streams: persons, memberships, journal entries, and ledger codes."""
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, ClassVar
 
 from tap_amilia.client import AmiliaStream
@@ -24,6 +25,8 @@ INTEGER = scalar("integer")
 NUMBER = scalar("number")
 BOOLEAN = scalar("boolean")
 REFERENCE = obj(Id=INTEGER, Name=STRING)
+ID_REFERENCE = obj(Id=INTEGER)
+LEDGER = obj(Id=INTEGER, Code=STRING, Title=STRING)
 PERSON = obj(
     Id=INTEGER,
     FirstName=STRING,
@@ -220,4 +223,84 @@ class MembershipsSoldStream(AmiliaStream):
         State=STRING,
         Membership=REFERENCE,
         Person=PERSON,
+    )
+
+
+class JournalEntriesStream(AmiliaStream):
+    """Sub-ledger journal entries (INCREMENTAL on EffectiveDate).
+
+    Endpoint: GET /JournalEntries with an inclusive from/to date window.
+    Amilia schedules revenue recognition ahead of time, so to is capped at
+    today (UTC) to keep future-dated entries out of the sync and the bookmark.
+    Each run re-reads the day before the bookmark: entries for a day keep
+    arriving until that day ends in the organization's time zone.
+
+    EffectiveDate stays an ISO string with its UTC offset: its date part is the
+    organization's accounting date, which a UTC timestamp would shift.
+    """
+
+    name = "journal_entries"
+    path = "/JournalEntries"
+    replication_key = "EffectiveDate"
+    is_sorted = False
+
+    def get_filters(self, context: dict | None) -> dict[str, Any]:
+        """Window the sync from the bookmark (or start_date) through today."""
+        start_date = self.config["start_date"]
+        bookmark = self.get_starting_replication_key_value(context) or start_date
+        resume_date = date.fromisoformat(bookmark[:10]) - timedelta(days=1)
+        return {
+            "from": max(date.fromisoformat(start_date), resume_date).isoformat(),
+            "to": datetime.now(timezone.utc).date().isoformat(),
+        }
+
+    schema = obj(
+        Id=INTEGER,
+        EffectiveDate=STRING,
+        LedgerEntry=LEDGER,
+        Amount=NUMBER,
+        PostingType=STRING,
+        InvoiceItem=ID_REFERENCE,
+        Invoice=ID_REFERENCE,
+        Payment=ID_REFERENCE,
+        Account=ID_REFERENCE,
+        IsCorrection=BOOLEAN,
+        GroupType=STRING,
+        Details=array(
+            obj(
+                Id=INTEGER,
+                Amount=NUMBER,
+                PostingType=STRING,
+                RevenueLedger=LEDGER,
+                DeferredRevenueLedger=LEDGER,
+                ContraRevenueLedger=LEDGER,
+                DeferredContraRevenueLedger=LEDGER,
+                LiabilityLedger=LEDGER,
+                InvoiceItem=ID_REFERENCE,
+            )
+        ),
+    )
+
+
+class LedgerCodesStream(AmiliaStream):
+    """Active general-ledger codes (FULL_TABLE), the accounts journal entries post to.
+
+    Endpoint: GET /Ledgercodes with showArchived=false.
+    """
+
+    name = "ledger_codes"
+    path = "/Ledgercodes"
+
+    def get_filters(self, context: dict | None) -> dict[str, Any]:
+        """Exclude archived ledger codes."""
+        return {"showArchived": "false"}
+
+    schema = obj(
+        Id=INTEGER,
+        Code=STRING,
+        Title=STRING,
+        Description=STRING,
+        LedgerType=STRING,
+        IsArchived=BOOLEAN,
+        IsSystemGenerated=BOOLEAN,
     )

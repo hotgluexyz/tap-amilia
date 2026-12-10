@@ -51,10 +51,10 @@ class AmiliaAuthenticator(APIAuthenticatorBase):
 
 
 class AmiliaStream(RESTStream):
-    """Full-table Amilia v3 stream with Items / Paging.Next pagination.
+    """Amilia v3 stream with Items / Paging.Next pagination.
 
-    All Amilia streams are FULL_TABLE: the API has no safe updated-since
-    filters for incremental replication.
+    Streams default to FULL_TABLE: most Amilia endpoints have no safe
+    updated-since filter for incremental replication.
     """
 
     primary_keys: ClassVar[list[str]] = ["Id"]
