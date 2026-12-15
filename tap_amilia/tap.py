@@ -7,19 +7,28 @@ from typing import ClassVar
 from hotglue_singer_sdk import Stream, Tap
 from hotglue_singer_sdk import typing as th
 
-from tap_amilia.streams import MembershipsSoldStream, MembershipsStream, PersonsStream
+from tap_amilia.streams import (
+    JournalEntriesStream,
+    LedgerCodesStream,
+    MembershipsSoldStream,
+    MembershipsStream,
+    PersonsStream,
+)
 
 STREAM_TYPES = [
     PersonsStream,
     MembershipsStream,
     MembershipsSoldStream,
+    JournalEntriesStream,
+    LedgerCodesStream,
 ]
 
 
 class TapAmilia(Tap):
-    """Extract Amilia persons, membership definitions, and sold memberships.
+    """Extract Amilia persons, memberships, journal entries, and ledger codes.
 
-    All streams are FULL_TABLE. The Amilia API has no safe updated-since filters.
+    journal_entries is INCREMENTAL on EffectiveDate; all other streams are
+    FULL_TABLE because their endpoints have no safe updated-since filters.
     """
 
     name = "tap-amilia"
@@ -59,8 +68,8 @@ class TapAmilia(Tap):
             th.DateType,
             default="2000-01-01",
             description=(
-                "Inclusive purchase-history lower bound (YYYY-MM-DD) for "
-                "memberships_sold; not an incremental bookmark"
+                "Inclusive lower bound (YYYY-MM-DD) for memberships_sold purchase "
+                "history and for the first journal_entries sync"
             ),
         ),
         th.Property(

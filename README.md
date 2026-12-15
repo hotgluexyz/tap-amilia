@@ -11,7 +11,7 @@ Minimal Amilia v3 Singer tap using `hotglue-singer-sdk`. Python **3.10**.
 | `org_identifier` | yes | — | Organization numeric ID or URL slug (letters, digits, `_`, `-`) |
 | `language` | no | `en` | `en` or `fr` |
 | `per_page` | no | `200` | Integer from 5 through 500 |
-| `start_date` | no | `2000-01-01` | Inclusive purchase-history lower bound for `memberships_sold`, `YYYY-MM-DD` (not an incremental bookmark) |
+| `start_date` | no | `2000-01-01` | Inclusive lower bound, `YYYY-MM-DD`, for `memberships_sold` purchase history and the first `journal_entries` sync |
 | `show_archived` | no | `false` | Include archived persons on the `persons` stream (`showArchived`) |
 | `show_hidden` | no | `false` | Include hidden membership definitions on the `memberships` stream (`showHidden`) |
 
@@ -35,17 +35,28 @@ Discovery requires configuration but makes **no API calls**.
 ## Stream contract
 
 All endpoints have prefix `/api/v3/{language}/org/{org_identifier}`.
-All streams use **FULL_TABLE**: Amilia has no safe updated-since filters, so every
-run re-reads the configured range. Sold memberships always send `from=start_date`
-to avoid Amilia's last-30-days default. Definitions include hidden/inactive entries
-(`showActiveonly=false`, plus `showHidden` from config `show_hidden`); persons
-send `showArchived` from config `show_archived`. Both visibility flags default false.
+`journal_entries` is **INCREMENTAL** on `EffectiveDate`; every other stream is
+**FULL_TABLE** because its endpoint has no safe updated-since filter. Sold memberships
+always send `from=start_date` to avoid Amilia's last-30-days default. Definitions include
+hidden/inactive entries (`showActiveonly=false`, plus `showHidden` from config
+`show_hidden`); persons send `showArchived` from config `show_archived`. Both visibility
+flags default false.
 
 | Stream | Endpoint | Primary key | Meaning |
 |---|---|---|---|
 | `persons` | `/persons` | `Id` | Persons, account/owner IDs, contact details, address, and `Memberships[].Id` |
 | `memberships` | `/memberships` | `Id` | Membership definitions, price, restrictions and duration configuration |
 | `memberships_sold` | `/memberships/sold` | `Id`, `InvoiceItemId` | Purchases with `MembershipId`, `Person.Id`, `EffectiveDate`, nullable `ExpirationDate`, and `State` |
+| `journal_entries` | `/JournalEntries` | `Id` | One-sided sub-ledger postings: `EffectiveDate`, `LedgerEntry`, `Amount`, `PostingType`, invoice/payment/account references, `IsCorrection`, `GroupType`, and `Details[]` |
+| `ledger_codes` | `/Ledgercodes` | `Id` | Active ledger codes (`showArchived=false`) with `Code`, `Title`, and `LedgerType` |
+
+Journal entries are windowed by `from`/`to` dates. `from` is `start_date` on the first
+sync, then the day before the `EffectiveDate` bookmark, because entries for a day keep
+arriving until it ends in the organization's time zone. `to` is today (UTC): Amilia
+schedules revenue recognition entries in advance and returns them when `to` is omitted.
+Each entry posts one side; summing `Amount` signed by `PostingType` over a day nets to
+zero. `Details` break an entry's amount down by revenue/deferred/contra ledgers and do
+not post separately.
 
 Sold `Id` is **not unique across full purchase history**: renewals share `Id` with
 different invoice items. The composite key preserves those occurrences.
